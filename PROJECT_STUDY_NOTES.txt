@@ -1,0 +1,590 @@
+PRODUCTION-GRADE AI DOCUMENT ASSISTANT - STUDY NOTES
+====================================================
+
+Project summary
+---------------
+This project is a full-stack AI document assistant. A user uploads PDF or text files from the frontend, the backend extracts text, splits the text into chunks, creates embeddings, stores those chunks in a local JSON index, and answers user questions using a simple RAG pipeline.
+
+RAG means Retrieval-Augmented Generation. In this project the "generation" part is mostly extractive/rule-based, not a real hosted LLM. The backend retrieves the most relevant document chunks and formats an answer from those chunks.
+
+
+Tech stack
+----------
+Backend:
+- Python 3.11+
+- FastAPI for REST APIs and streaming APIs
+- Pydantic and Pydantic Settings for request/response models and environment config
+- Uvicorn as the ASGI server
+- python-multipart for file uploads
+- marker-pdf for PDF text extraction
+- Pytest for backend tests
+- JSON files as local storage for metadata, chunks, and cache
+
+Frontend:
+- React 18
+- TypeScript
+- Vite for frontend dev/build tooling
+- Tailwind CSS for styling
+- Fetch API and ReadableStream for API calls and streamed chat output
+
+DevOps/runtime:
+- Docker Compose with backend, frontend, and Redis services
+- Redis is included as a future production extension, but the current cache implementation uses JSON files
+
+
+Important folders
+-----------------
+backend/
+- Main backend application code.
+
+backend/controllers/
+- FastAPI route handlers.
+- documents.py handles upload, list documents, and get document.
+- query.py handles normal query and streaming query.
+- health.py provides /health.
+- dependencies.py provides API key validation and dependency injection.
+
+backend/services/
+- Business logic layer.
+- document_service.py coordinates upload ingestion, duplicate checking, metadata storage, embeddings, and indexing.
+- query_service.py coordinates query embedding, retrieval, cache lookup, answer generation, and response creation.
+- cache.py provides a simple JSON-backed cache.
+- registry.py builds the service container used by the API.
+
+backend/pipelines/
+- ingestion.py extracts document text and builds chunks.
+
+backend/retrievers/
+- hybrid.py ranks chunks using semantic similarity plus lexical keyword overlap.
+
+backend/embeddings/
+- provider.py creates fallback hash-based embeddings.
+
+backend/llm/
+- orchestrator.py creates answers from retrieved chunks.
+- It supports qa, summary, and extract modes.
+
+backend/models/
+- schemas.py defines Pydantic request and response models.
+
+backend/utils/
+- config.py loads settings from .env and creates data directories.
+- text.py contains whitespace normalization, sentence splitting, deduplication, and chunking.
+- hashing.py contains SHA-256 helpers.
+- logging.py configures rotating file logs.
+
+backend/data/
+- Runtime data folder.
+- uploads/ stores uploaded files.
+- documents.json stores document metadata.
+- indexes/chunks.json stores indexed chunks and embeddings.
+- cache/query-cache.json stores query cache.
+- logs/app.log stores backend logs.
+
+frontend/
+- React frontend.
+
+frontend/src/pages/App.tsx
+- Main UI layout.
+- Left side: intro card, upload card, document list.
+- Right side: chat panel.
+
+frontend/src/components/
+- ChatPanel.tsx renders chat messages, confidence, sources, and ask input.
+- UploadCard.tsx handles file selection.
+- DocumentList.tsx shows indexed document metadata.
+
+frontend/src/hooks/useAssistant.ts
+- Main frontend state hook.
+- Loads documents on page load.
+- Uploads selected files.
+- Sends questions and updates streamed assistant messages.
+
+frontend/src/services/api.ts
+- Contains frontend API functions.
+- Uses VITE_API_BASE and VITE_API_KEY from environment variables.
+
+
+Backend request flow
+--------------------
+1. FastAPI app starts in backend/main.py.
+2. The lifespan function configures logging and builds a ServiceContainer.
+3. ServiceContainer creates:
+   - Settings
+   - EmbeddingProvider
+   - HybridRetriever
+   - DocumentPipeline
+   - JsonCache
+   - DocumentService
+   - QueryService
+4. Middleware is registered:
+   - CORS middleware allows frontend requests.
+   - RequestLoggingMiddleware logs path, method, status, and latency.
+   - RateLimitMiddleware limits requests per client IP.
+5. Routers are included:
+   - /health
+   - /api/upload
+   - /api/docs
+   - /api/docs/{document_id}
+   - /api/query
+   - /api/query/stream
+
+
+Upload and ingestion flow
+-------------------------
+Endpoint: POST /api/upload
+
+1. Frontend sends files as multipart/form-data.
+2. require_api_key checks the x-api-key header.
+3. DocumentService.ingest_uploads reads each file.
+4. SHA-256 hash is generated from file bytes.
+5. If the same SHA-256 already exists, the previous document metadata is returned. This avoids duplicate indexing.
+6. A document ID is generated.
+7. The uploaded file is saved under backend/data/uploads/.
+8. DocumentPipeline.extract_text reads text:
+   - .txt files are read directly.
+   - .pdf files are processed with marker-pdf.
+   - Other files are attempted as text.
+9. Text is normalized.
+10. Text is split into chunks using chunk_text.
+11. EmbeddingProvider creates embeddings for chunks.
+12. HybridRetriever.add stores each chunk and embedding in backend/data/indexes/chunks.json.
+13. Document metadata is stored in backend/data/documents.json.
+
+
+Query flow
+----------
+Endpoint: POST /api/query or POST /api/query/stream
+
+1. Frontend sends a question and mode.
+2. API key is checked.
+3. QueryService builds a cache key from mode, question, and filters.
+4. If the answer exists in JSON cache, cached response is returned.
+5. The question is embedded using EmbeddingProvider.
+6. HybridRetriever.search ranks chunks using:
+   - 75% semantic score from cosine similarity of embeddings
+   - 25% lexical score from overlapping terms
+7. If no good chunks are found, backend returns "I don't know based on the indexed sources."
+8. RagOrchestrator creates the answer:
+   - qa mode: finds direct field matches or top matching sentences.
+   - summary mode: returns top summary-like sentences.
+   - extract mode: extracts simple title-case names and dates placeholder.
+9. Confidence is calculated from average retrieved chunk scores.
+10. Response is stored in cache and returned.
+11. Streaming endpoint simulates streaming by splitting the final answer into words and sending Server-Sent Events.
+
+
+Frontend flow
+-------------
+1. main.tsx mounts the React app.
+2. App.tsx calls useAssistant().
+3. useAssistant loads existing documents with fetchDocuments().
+4. UploadCard sends selected files to handleUpload().
+5. handleUpload calls uploadDocuments() and updates document state.
+6. ChatPanel sends questions to ask().
+7. ask() creates user and assistant messages.
+8. streamQuery() calls /api/query/stream.
+9. Tokens are read from the response stream and appended to the assistant message.
+10. Final response attaches confidence and sources to the assistant message.
+
+
+API endpoints
+-------------
+GET /health
+- No API key required.
+- Returns {"status": "ok"}.
+
+POST /api/upload
+- Requires x-api-key.
+- Accepts multipart files under field name files.
+- Returns uploaded/indexed document metadata.
+
+GET /api/docs
+- Requires x-api-key.
+- Returns list of indexed documents.
+
+GET /api/docs/{document_id}
+- Requires x-api-key.
+- Returns one document metadata record.
+
+POST /api/query
+- Requires x-api-key.
+- JSON body example:
+  {"question":"What is this document about?","mode":"qa"}
+
+POST /api/query/stream
+- Requires x-api-key.
+- Same body as /api/query.
+- Returns text/event-stream events.
+
+
+Environment variables
+---------------------
+Defined in .env.example:
+
+API_KEY=local-dev-key
+- Backend API key expected in x-api-key header.
+
+LLM_PROVIDER=extractive
+- Current mode is extractive. No real external LLM is used.
+
+REDIS_URL=redis://localhost:6379/0
+- Present for future Redis integration.
+
+VITE_API_KEY=local-dev-key
+- Frontend API key.
+
+VITE_API_BASE=http://localhost:8000/api
+- Frontend backend base URL.
+
+
+How to run locally
+------------------
+Backend:
+1. Open terminal at project root.
+2. Create and activate virtual environment:
+   python3 -m venv .venv
+   source .venv/bin/activate
+3. Install dependencies:
+   pip install -r backend/requirements.txt
+4. Start backend:
+   PYTHONPATH=. python3 -m uvicorn backend.main:app --reload
+5. Backend runs at:
+   http://localhost:8000
+
+Frontend:
+1. Open another terminal.
+2. Go to frontend:
+   cd frontend
+3. Install dependencies:
+   npm install
+4. Start frontend:
+   npm run dev
+5. Frontend runs at:
+   http://localhost:5173
+
+Docker:
+1. From project root:
+   docker compose up --build
+2. Backend:
+   http://localhost:8000
+3. Frontend:
+   http://localhost:5173
+
+Testing:
+1. From project root:
+   PYTHONPATH=. pytest backend/tests
+
+
+Important concepts to learn
+---------------------------
+FastAPI:
+- Used to create APIs quickly.
+- APIRouter separates route groups.
+- Depends is used for dependency injection and API key checks.
+- UploadFile and File handle file uploads.
+- StreamingResponse sends streaming output.
+
+Pydantic:
+- Validates request bodies and response objects.
+- QueryRequest validates question and mode.
+- QueryResponse defines final answer shape.
+
+Middleware:
+- Code that runs around every request.
+- RequestLoggingMiddleware records request latency.
+- RateLimitMiddleware limits number of requests per minute per client.
+
+CORS:
+- Allows frontend running on localhost:5173 to call backend running on localhost:8000.
+
+Service layer:
+- Keeps business logic outside route handlers.
+- Routes stay thin; services do real work.
+
+Dependency injection:
+- get_container gets the app service container from request.app.state.
+- This avoids creating services repeatedly inside every route.
+
+SHA-256 hashing:
+- Used to identify duplicate files.
+- If same file is uploaded again, project returns existing metadata.
+
+Chunking:
+- Long documents are split into smaller text chunks.
+- This is important because retrieval works better on smaller sections.
+- Overlap helps preserve context between chunks.
+
+Embeddings:
+- Embeddings convert text into numeric vectors.
+- This project uses hash-based fallback embeddings.
+- Production systems normally use sentence-transformers or an embedding API.
+
+Cosine similarity:
+- Measures similarity between two vectors.
+- Used to compare query embedding with chunk embeddings.
+
+Hybrid retrieval:
+- Combines semantic vector similarity and lexical keyword overlap.
+- This project uses 75% semantic score and 25% lexical score.
+
+RAG:
+- Retrieve relevant chunks first.
+- Generate or format answer using retrieved chunks.
+- Return sources so the answer is grounded.
+
+Caching:
+- Query responses are cached in JSON.
+- Repeated same question can return faster.
+
+Streaming:
+- Backend returns Server-Sent Events.
+- Frontend reads the stream with response.body.getReader().
+- In this project the answer is generated first, then streamed word by word.
+
+TypeScript:
+- Adds types for frontend API responses and state.
+- Helps catch mistakes before runtime.
+
+React hooks:
+- useAssistant is a custom hook that manages documents, messages, loading, upload, and query state.
+
+Tailwind CSS:
+- Utility-first CSS framework.
+- Most styling is inside className strings.
+
+
+Strengths of this project
+-------------------------
+- Clean layered architecture.
+- Separate controller, service, pipeline, retriever, embedding, and frontend layers.
+- API key protection exists.
+- Duplicate file detection exists.
+- Local persistence makes it runnable without paid cloud services.
+- Streaming endpoint exists.
+- Source chunks and confidence are returned.
+- Docker Compose support exists.
+- Test coverage starts with chunking behavior.
+
+
+Current limitations
+-------------------
+- The embedding implementation is hash-based, not a real semantic model.
+- The LLM/orchestrator is extractive and rule-based, not a real generative LLM.
+- JSON storage is simple but not ideal for concurrent production use.
+- Redis service exists in Docker Compose but JsonCache is still used.
+- PDF extraction depends on marker-pdf and may be heavy.
+- Page numbers are currently set to 1 for all chunks.
+- Summarise and Key Insights buttons in DocumentList are UI-only and do not trigger actions.
+- Streaming is simulated after the full answer is ready.
+- No authentication system beyond a static API key.
+- Only one backend unit test currently exists.
+
+
+Good production upgrade ideas
+-----------------------------
+- Replace hash embeddings with sentence-transformers/all-MiniLM-L6-v2 or BAAI/bge-small-en-v1.5.
+- Replace JSON index with FAISS, Chroma, Qdrant, or pgvector.
+- Add BM25 for stronger lexical search.
+- Add cross-encoder reranking for better top results.
+- Add real LLM integration with Ollama, Groq, OpenAI-compatible server, or another provider.
+- Use Redis for cache instead of JSON.
+- Use PostgreSQL for document metadata.
+- Store uploaded files in S3-compatible object storage.
+- Add background workers with Celery or RQ for long document processing.
+- Add OCR with Tesseract.
+- Add table extraction with Camelot or Tabula.
+- Add document deletion and re-indexing.
+- Add selected-document filters in the frontend.
+- Add end-to-end tests and API tests.
+- Add better error messages and progress states during upload.
+
+
+Common interview questions and answers
+--------------------------------------
+1. What is this project?
+Answer: It is a full-stack AI document assistant using FastAPI and React. Users upload documents, backend extracts and chunks text, creates embeddings, retrieves relevant chunks, and returns source-grounded answers.
+
+2. What is RAG?
+Answer: RAG stands for Retrieval-Augmented Generation. Instead of answering only from model memory, the system first retrieves relevant document chunks and then generates or formats an answer from that context.
+
+3. Why do we chunk documents?
+Answer: Documents can be too large to search or pass to a model as one block. Chunking creates smaller searchable units and improves retrieval precision.
+
+4. Why use overlap in chunks?
+Answer: Overlap prevents important context from being lost at chunk boundaries. If one sentence depends on the previous sentence, overlap helps preserve that connection.
+
+5. How are duplicate documents avoided?
+Answer: The backend calculates SHA-256 hash of uploaded file bytes. If the same hash already exists in documents.json, it returns the existing record instead of indexing again.
+
+6. What is an embedding?
+Answer: An embedding is a numeric vector representation of text. Similar text should have similar vectors, allowing semantic search.
+
+7. What embedding model is used here?
+Answer: The current implementation uses a fallback hash-based embedding provider with 128 dimensions. The README recommends replacing it with sentence-transformers for production.
+
+8. What is cosine similarity?
+Answer: Cosine similarity measures the angle between two vectors. It is commonly used to compare query embeddings and document chunk embeddings.
+
+9. What makes retrieval hybrid in this project?
+Answer: The retriever combines semantic similarity from embeddings with lexical overlap from matching terms. Score = 75% semantic + 25% lexical.
+
+10. What does FastAPI do in this project?
+Answer: FastAPI exposes backend routes for health checks, document upload/listing, querying, and streaming query responses.
+
+11. What is Pydantic used for?
+Answer: Pydantic validates API request and response data. It ensures fields like question, mode, sources, and confidence have expected types.
+
+12. How is API security handled?
+Answer: Routes under /api require x-api-key. The key is compared with API_KEY from environment settings.
+
+13. Is this enough security for production?
+Answer: No. A static API key is basic protection. Production should use user authentication, authorization, secure secrets, rate limiting, audit logs, and HTTPS.
+
+14. What is middleware?
+Answer: Middleware runs before and after requests. This project uses it for request logging and rate limiting.
+
+15. What is CORS and why is it needed?
+Answer: CORS controls cross-origin browser requests. It allows the frontend on localhost:5173 to call the backend on localhost:8000.
+
+16. How is data stored?
+Answer: Uploaded files are stored in backend/data/uploads. Metadata, chunks, embeddings, and cache are stored as JSON files under backend/data.
+
+17. Why is JSON storage not ideal for production?
+Answer: JSON files are simple but weak for concurrent writes, large indexes, backups, querying, and scaling. Databases/vector stores are better for production.
+
+18. What does QueryService do?
+Answer: It checks cache, embeds the question, retrieves top chunks, handles low-confidence cases, calls the orchestrator, computes confidence, caches response, and returns QueryResponse.
+
+19. What does DocumentService do?
+Answer: It handles uploaded files, duplicate detection, saving files, extracting text, chunking, embedding, indexing, and storing metadata.
+
+20. What does RagOrchestrator do?
+Answer: It creates answers from retrieved chunks. It supports qa, summary, and extract modes using rule-based logic.
+
+21. Is a real LLM used?
+Answer: No. The current project uses extractive/rule-based answer generation. It is designed so a real LLM provider can be added later.
+
+22. How does streaming work?
+Answer: /api/query/stream returns Server-Sent Events. It gets the full response first, then sends answer words as token events and finally sends the complete response.
+
+23. Is streaming real token-by-token LLM streaming?
+Answer: No. It is simulated streaming. Real LLM streaming would stream tokens as the model generates them.
+
+24. How does the frontend manage state?
+Answer: The useAssistant hook stores documents, messages, loading state, and errors. It exposes handleUpload and ask functions.
+
+25. How does the frontend call APIs?
+Answer: frontend/src/services/api.ts uses fetch. It sends x-api-key and uses VITE_API_BASE for backend URL.
+
+26. What are Server-Sent Events?
+Answer: SSE is a one-way streaming mechanism where server sends events over an HTTP response. The frontend reads the stream and updates UI progressively.
+
+27. What test exists in this project?
+Answer: backend/tests/test_chunking.py tests that chunk_text creates multiple chunks, deduplicates chunks, and preserves expected content.
+
+28. What tests should be added?
+Answer: Tests for upload, duplicate detection, API key validation, retrieval ranking, query cache, streaming output, failed PDF extraction, and frontend API functions.
+
+29. How would you improve retrieval quality?
+Answer: Use real embeddings, BM25, FAISS/vector DB, metadata filters, reranking, page-aware chunks, and better text cleaning.
+
+30. How would you add a real LLM?
+Answer: Replace or extend RagOrchestrator to build a prompt from retrieved chunks, call an LLM provider, stream tokens, and return answer with citations.
+
+31. How would you handle large PDF processing?
+Answer: Use background jobs, store processing status, show progress in frontend, add retries, and move heavy extraction to worker processes.
+
+32. Why use a service container?
+Answer: It centralizes service construction and makes dependency management cleaner. Routes can access already-created services through app.state.
+
+33. What is request_id in QueryResponse?
+Answer: It uniquely identifies each query response, useful for logging, debugging, tracing, and support.
+
+34. How is confidence calculated?
+Answer: It averages retrieved chunk scores, clamps the result between 0.15 and 0.98, and rounds it.
+
+35. What happens when retrieval confidence is too low?
+Answer: If no chunks exist or the top score is below 0.12, the system returns "I don't know based on the indexed sources."
+
+36. Why is source attribution important?
+Answer: It helps users verify answers and reduces blind trust in AI output.
+
+37. What is the purpose of .env.example?
+Answer: It documents required environment variables for local setup.
+
+38. What does Docker Compose run?
+Answer: It runs a Python backend container, a Node frontend container, and a Redis container.
+
+39. Is Redis actually used by the app now?
+Answer: Redis is configured for future use, but the current code uses JsonCache instead.
+
+40. Explain the project in 60 seconds.
+Answer: This is a FastAPI and React document assistant. Users upload PDFs or text files. The backend hashes files for deduplication, extracts text, chunks it, creates embeddings, and stores chunk vectors in a local JSON index. When the user asks a question, the backend embeds the query, performs hybrid retrieval using vector similarity and keyword overlap, and formats a source-grounded answer with confidence. The frontend provides upload, document list, and chat UI with streamed responses.
+
+
+How to explain architecture in an interview
+-------------------------------------------
+Use this flow:
+"The frontend is React with TypeScript and Vite. It uploads documents and streams chat responses. The backend is FastAPI. Routes are thin and protected by an API key. Business logic is in service classes. The document service handles ingestion and indexing. The query service handles cache, retrieval, and answer generation. The retriever uses hybrid scoring over locally persisted chunks. The project is intentionally built with clean boundaries so JSON storage, hash embeddings, and extractive answers can later be swapped for Redis, FAISS, real embeddings, and a real LLM."
+
+
+Files you should read first
+---------------------------
+1. README.md
+2. backend/main.py
+3. backend/utils/config.py
+4. backend/controllers/documents.py
+5. backend/services/document_service.py
+6. backend/pipelines/ingestion.py
+7. backend/embeddings/provider.py
+8. backend/retrievers/hybrid.py
+9. backend/services/query_service.py
+10. backend/llm/orchestrator.py
+11. frontend/src/services/api.ts
+12. frontend/src/hooks/useAssistant.ts
+13. frontend/src/pages/App.tsx
+
+
+Best learning path
+------------------
+1. Run the backend and frontend.
+2. Upload a small .txt file first.
+3. Check backend/data/documents.json.
+4. Check backend/data/indexes/chunks.json.
+5. Ask a question in the UI.
+6. Check backend/data/cache/query-cache.json.
+7. Read the request flow in controllers.
+8. Read service logic.
+9. Read retriever scoring.
+10. Read frontend stream handling.
+11. Run pytest.
+12. Try changing top_k or chunk size and observe behavior.
+
+
+Quick commands
+--------------
+Backend:
+PYTHONPATH=. python3 -m uvicorn backend.main:app --reload
+
+Frontend:
+cd frontend
+npm run dev
+
+Tests:
+PYTHONPATH=. pytest backend/tests
+
+Docker:
+docker compose up --build
+
+Health check:
+curl http://localhost:8000/health
+
+List documents:
+curl http://localhost:8000/api/docs -H "x-api-key: local-dev-key"
+
+Ask question:
+curl -X POST http://localhost:8000/api/query \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: local-dev-key" \
+  -d '{"question":"What is this document about?","mode":"qa"}'
